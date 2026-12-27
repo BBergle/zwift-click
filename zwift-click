@@ -20,17 +20,21 @@ KEYS = {
     "i": 23, "o": 24, "p": 25, "enter": 28, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34,
     "h": 35, "j": 36, "k": 37, "l": 38, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48,
     "n": 49, "m": 50, "space": 57, "up": 103, "left": 105, "right": 106, "down": 108,
+    "click": 0x110,   # left mouse button
 }
+# These move the mouse pointer instead of pressing a key: (x, y) direction.
+POINTER = {"mouse-up": (0, -1), "mouse-down": (0, 1), "mouse-left": (-1, 0), "mouse-right": (1, 0)}
 
-# Controller button -> key. MyWhoosh: K/I shift, A/D steer, H hides the UI, 1-7 emotes.
+# Controller button -> key. MyWhoosh: K/I shift, A/D steer, 1-7 emotes. Its menus have no
+# keys at all, so the left side moves the mouse pointer, A clicks and B is Esc.
 KEYMAP = {
     "plus": "k", "minus": "i",
-    "y": "h", "z": "a", "a": "d", "b": "i",                  # right v2; B shifts down
-    "up": "up", "down": "down", "left": "a", "right": "d",   # left v2
+    "a": "click", "b": "esc", "z": "a", "y": "d",            # right v2
+    "up": "mouse-up", "down": "mouse-down", "left": "mouse-left", "right": "mouse-right",  # left v2
 }
 # Held for as long as the button is. Everything else is one tap per press, so that
 # keyboard auto-repeat can't turn a long press into several shifts.
-HOLD_KEYS = {"a", "d", "up", "down", "left", "right"}
+HOLD_KEYS = {"a", "d", "up", "down", "left", "right", "click", *POINTER}
 
 ZWIFT_COMPANY = 0x094A
 V1, V2_RIGHT, V2_LEFT = 0x09, 0x0A, 0x0B     # first byte of the manufacturer data
@@ -97,24 +101,62 @@ def decode(kind, packet):
 
 
 class Keyboard:
-    """A virtual keyboard. Holds are counted per source, so two buttons can share a key."""
+    """A virtual keyboard and mouse. Holds are counted per source, so two buttons can share a key."""
 
     def __init__(self, keymap):
         self.keymap = keymap
         self.holders = {}
         self.taps = asyncio.Lock()
         self.tasks = set()
+        self.moving = set()
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, 0x40045564, 1)                  # UI_SET_EVBIT, EV_KEY
-        for code in range(1, 128):
+        for code in (*range(1, 128), KEYS["click"]):
             fcntl.ioctl(self.fd, 0x40045565, code)           # UI_SET_KEYBIT
+        fcntl.ioctl(self.fd, 0x40045564, 2)                  # UI_SET_EVBIT, EV_REL
+        for code in (0, 1):
+            fcntl.ioctl(self.fd, 0x40045566, code)           # UI_SET_RELBIT, REL_X and REL_Y
         setup = struct.pack("4H80sI", 0x06, 0x1209, 0x0001, 1, b"Zwift Click keyboard", 0)
         fcntl.ioctl(self.fd, 0x405C5503, setup)              # UI_DEV_SETUP
         fcntl.ioctl(self.fd, 0x5501)                         # UI_DEV_CREATE
 
+    def emit(self, *events):
+        """Write (type, code, value) events followed by a sync."""
+        os.write(self.fd, b"".join(struct.pack("llHHi", 0, 0, *e) for e in (*events, (0, 0, 0))))
+
     def send(self, key, down):
-        event = struct.Struct("llHHi")
-        os.write(self.fd, event.pack(0, 0, 1, KEYS[key], int(down)) + event.pack(0, 0, 0, 0, 0))
+        if key not in POINTER:
+            self.emit((1, KEYS[key], int(down)))
+        elif not down:
+            self.moving.discard(key)
+        else:
+            self.moving.add(key)
+            if len(self.moving) == 1:
+                self.start(self.move())
+
+    async def move(self):
+        """Move the pointer while a direction is held: slowly at first, then faster."""
+        begin = last = time.monotonic()
+        rest = [0.0, 0.0]
+        while self.moving:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            step = min(1600, 200 + 1400 * (now - begin)) * (now - last)
+            last = now
+            events = []
+            for axis in (0, 1):
+                rest[axis] += step * sum(POINTER[key][axis] for key in self.moving)
+                whole = int(rest[axis])
+                rest[axis] -= whole
+                if whole:
+                    events.append((2, axis, whole))
+            if events:
+                self.emit(*events)
+
+    def start(self, work):
+        task = asyncio.ensure_future(work)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     async def tap(self, key):
         async with self.taps:
@@ -128,9 +170,7 @@ class Keyboard:
         if key is None:
             return
         if key not in HOLD_KEYS:
-            task = asyncio.ensure_future(self.tap(key))
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
+            self.start(self.tap(key))
             return
         holders = self.holders.setdefault(key, set())
         if not holders:
@@ -146,6 +186,9 @@ class Keyboard:
                 self.send(key, False)
 
     def close(self):
+        self.moving.clear()
+        for task in self.tasks:
+            task.cancel()
         os.close(self.fd)   # removes the device, which releases every key
 
 
@@ -307,8 +350,10 @@ async def bridge(keymap, idle_restart):
                 for path, props in (await bluez.objects("org.bluez.Device1")).items():
                     data = props.get("ManufacturerData", {}).get(ZWIFT_COMPANY)
                     kind = bytes(data.value)[:1] if data else b""
-                    # RSSI is only there while the device is actually being seen.
-                    if kind and kind[0] in NAMES and "RSSI" in props and path not in active:
+                    # RSSI is only there while the device is actually being seen. One that is
+                    # still connected, say after a crash, isn't seen but can be taken over.
+                    here = "RSSI" in props or props.get("Connected")
+                    if kind and kind[0] in NAMES and here and path not in active:
                         return path, kind[0]
         finally:
             await bluez.call(adapter, "org.bluez.Adapter1", "StopDiscovery")
@@ -358,9 +403,9 @@ async def bridge(keymap, idle_restart):
 
 def mapping(text):
     button, _, key = text.lower().partition("=")
-    if button not in KEYMAP or key not in KEYS and key != "none":
+    if button not in KEYMAP or key not in {"none", *KEYS, *POINTER}:
         raise argparse.ArgumentTypeError(
-            f"{text!r}: use BUTTON=KEY\n  buttons: {' '.join(KEYMAP)}\n  keys: none {' '.join(KEYS)}")
+            f"{text!r}: use BUTTON=KEY\n  buttons: {' '.join(KEYMAP)}\n  keys: none {' '.join([*KEYS, *POINTER])}")
     return button, key
 
 

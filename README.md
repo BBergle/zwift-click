@@ -1,7 +1,7 @@
 # zwift-click
 
 Lets Zwift Click controllers shift and steer in MyWhoosh on Linux, including under Proton.
-One Python script: it reads the controllers over Bluetooth and presses keys on a virtual keyboard.
+One Python script: it reads the controllers over Bluetooth and acts as a keyboard and mouse.
 
 ## Requirements
 
@@ -31,12 +31,16 @@ The keys go to the focused window, so MyWhoosh has to be in front.
 | Button | Key | MyWhoosh |
 |---|---|---|
 | + | K | shift up |
-| − and B | I | shift down |
-| Z / A, left / right | A / D | steer while held |
-| Y | H | show or hide the UI |
-| up / down | arrow keys | |
+| − | I | shift down |
+| Z / Y | A / D | steer left / right while held |
+| arrows | mouse pointer | move around the menus; speeds up while held |
+| A | left mouse button | click; hold it to drag |
+| B | Esc | back |
 
-Change buttons with `--map`, e.g. `--map y=1 --map b=none`. See `--help` for the names.
+MyWhoosh has no keyboard shortcuts for its menus, hence the mouse. For shifting, turn on virtual
+shifting in MyWhoosh's settings. If the game hangs while loading, turn off the Steam overlay for it.
+
+Change buttons with `--map`, e.g. `--map y=1 --map left=a --map right=d`. See `--help` for the names.
 `--debug` prints every packet received.
 
 ## Which controllers
@@ -44,7 +48,7 @@ Change buttons with `--map`, e.g. `--map y=1 --map b=none`. See `--help` for the
 Tested with both sides of a Click v2 on firmware 1.2.0, on Fedora with KDE. The v1 is untested.
 
 - **Click (v1)**: firmware 1.1.0 or later.
-- **Click v2, right (Y Z A B +)**: works without Zwift, and can shift both ways on its own.
+- **Click v2, right (Y Z A B +)**: works without Zwift. On its own, add `--map b=i` to shift down with B.
   It falls asleep after a minute without a press, so the script restarts it after 45 idle seconds.
   It is away for a few seconds each time. `--idle-restart 0` turns this off; the first press
   after a pause then only wakes it.

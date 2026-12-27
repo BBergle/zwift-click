@@ -21,10 +21,15 @@ def v2(bits):
 class FakeKeyboard(zc.Keyboard):
     def __init__(self):
         self.keymap, self.holders, self.taps, self.tasks = zc.KEYMAP, {}, asyncio.Lock(), set()
-        self.sent = []
+        self.sent, self.moving, self.moved = [], set(), [0, 0]
 
-    def send(self, key, down):
-        self.sent.append((key, down))
+    def emit(self, *events):
+        names = {code: key for key, code in zc.KEYS.items()}
+        for kind, code, value in events:
+            if kind == 2:
+                self.moved[code] += value
+            else:
+                self.sent.append((names[code], bool(value)))
 
 
 class Decode(unittest.TestCase):
@@ -54,19 +59,46 @@ class Keys(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):      # the controller repeats its packets
             c.update({"plus"})
         await asyncio.gather(*kb.tasks)
-        c.update({"a"})
+        c.update({"y"})
         self.assertEqual(kb.sent, [("k", True), ("k", False), ("d", True)])
         c.update(set())
         self.assertEqual(kb.sent[-1], ("d", False))
 
     async def test_shared_key_released_by_last_holder(self):
         kb = FakeKeyboard()
-        kb.press("L", "right")
-        kb.press("R", "a")
-        kb.release("L", "right")
+        kb.press("L", "y")
+        kb.press("R", "y")
+        kb.release("L", "y")
         self.assertEqual(kb.sent, [("d", True)])
-        kb.release("R", "a")
+        kb.release("R", "y")
         self.assertEqual(kb.sent, [("d", True), ("d", False)])
+
+    async def test_pointer_moves_while_held(self):
+        kb = FakeKeyboard()
+        c = zc.Controller(None, kb, "/dev", zc.V2_LEFT, 0)
+        c.update({"right", "up"})
+        await asyncio.sleep(0.2)
+        c.update({"right"})
+        up = kb.moved[1]
+        await asyncio.sleep(0.2)
+        c.update(set())
+        await asyncio.gather(*kb.tasks)
+        x, y = kb.moved
+        self.assertTrue(60 < x < 400, x)
+        self.assertTrue(-200 < y < -20, y)
+        self.assertEqual(y, up)
+        await asyncio.sleep(0.05)
+        self.assertEqual([x, y], kb.moved)
+        self.assertEqual(kb.sent, [])
+
+    async def test_a_clicks_and_b_goes_back(self):
+        kb = FakeKeyboard()
+        c = zc.Controller(None, kb, "/dev", zc.V2_RIGHT, 0)
+        c.update({"a"})
+        c.update(set())
+        c.update({"b"})
+        await asyncio.gather(*kb.tasks)
+        self.assertEqual(kb.sent, [("click", True), ("click", False), ("esc", True), ("esc", False)])
 
     async def test_only_right_v2_restarts(self):
         self.assertEqual([zc.Controller(None, None, "", k, 45).idle_restart
