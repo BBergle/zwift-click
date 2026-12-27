@@ -1,0 +1,403 @@
+#!/usr/bin/python3
+"""Use Zwift Click controllers as a keyboard for MyWhoosh.
+
+Bluetooth goes through BlueZ (D-Bus), key presses through /dev/uinput.
+Run it on its own, or as Steam launch options:  /path/to/zwift-click %command%
+"""
+import argparse
+import asyncio
+import fcntl
+import os
+import signal
+import struct
+import sys
+import time
+
+# Linux key codes (linux/input-event-codes.h)
+KEYS = {
+    "esc": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10,
+    "0": 11, "tab": 15, "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22,
+    "i": 23, "o": 24, "p": 25, "enter": 28, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34,
+    "h": 35, "j": 36, "k": 37, "l": 38, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48,
+    "n": 49, "m": 50, "space": 57, "up": 103, "left": 105, "right": 106, "down": 108,
+}
+
+# Controller button -> key. MyWhoosh: K/I shift, A/D steer, H hides the UI, 1-7 emotes.
+KEYMAP = {
+    "plus": "k", "minus": "i",
+    "y": "h", "z": "a", "a": "d", "b": "i",                  # right v2; B shifts down
+    "up": "up", "down": "down", "left": "a", "right": "d",   # left v2
+}
+# Held for as long as the button is. Everything else is one tap per press, so that
+# keyboard auto-repeat can't turn a long press into several shifts.
+HOLD_KEYS = {"a", "d", "up", "down", "left", "right"}
+
+ZWIFT_COMPANY = 0x094A
+V1, V2_RIGHT, V2_LEFT = 0x09, 0x0A, 0x0B     # first byte of the manufacturer data
+DEBUG = False
+NAMES = {V1: "Click", V2_RIGHT: "Click v2 right", V2_LEFT: "Click v2 left"}
+# Active-low bits of the v2 button map, per side.
+V2_BITS = {
+    V2_RIGHT: {"a": 0x10, "b": 0x20, "y": 0x40, "z": 0x80, "plus": 0x1000},
+    V2_LEFT: {"left": 0x1, "up": 0x2, "right": 0x4, "down": 0x8, "minus": 0x100},
+}
+CHAR = "0000000{}-19ca-4651-86e5-fa29dcdd09d1"
+ASYNC, WRITE, SYNC = CHAR.format(2), CHAR.format(3), CHAR.format(4)
+LOCKED = (b"\xff\x05\x00\xea\x05", b"\xff\x05\x00\xfa\x05")
+RESTART = b"\x18"
+IDLE_RESTART = 45   # the right v2 falls asleep after 60 s without a press
+
+
+def log(*args):
+    print("zwift-click:", *args, file=sys.stderr, flush=True)
+
+
+def varint_fields(data):
+    """Yield (field, value) for the varint fields of a protobuf message."""
+    pos = 0
+
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        while True:
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return value
+
+    while pos < len(data):
+        tag = varint()
+        wire = tag & 7
+        if wire == 0:
+            yield tag >> 3, varint()
+        elif wire == 2:
+            size = varint()
+            pos += size
+        elif wire in (1, 5):
+            pos += 8 if wire == 1 else 4
+        else:
+            raise ValueError(f"unknown wire type {wire}")
+
+
+def decode(kind, packet):
+    """Return the set of pressed buttons, or None if this isn't a button packet."""
+    try:
+        if kind == V1 and packet[:1] == b"\x37":
+            state = {1: 0, 2: 0} | dict(varint_fields(packet[1:]))   # 0 means pressed
+            return {name for field, name in ((1, "plus"), (2, "minus")) if state[field] == 0}
+        if kind in V2_BITS and packet[:1] == b"\x23":
+            bits = dict(varint_fields(packet[1:])).get(1)
+            if bits is not None:
+                return {name for name, mask in V2_BITS[kind].items() if not bits & mask}
+    except (IndexError, ValueError):
+        pass
+    return None
+
+
+class Keyboard:
+    """A virtual keyboard. Holds are counted per source, so two buttons can share a key."""
+
+    def __init__(self, keymap):
+        self.keymap = keymap
+        self.holders = {}
+        self.taps = asyncio.Lock()
+        self.tasks = set()
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, 0x40045564, 1)                  # UI_SET_EVBIT, EV_KEY
+        for code in range(1, 128):
+            fcntl.ioctl(self.fd, 0x40045565, code)           # UI_SET_KEYBIT
+        setup = struct.pack("4H80sI", 0x06, 0x1209, 0x0001, 1, b"Zwift Click keyboard", 0)
+        fcntl.ioctl(self.fd, 0x405C5503, setup)              # UI_DEV_SETUP
+        fcntl.ioctl(self.fd, 0x5501)                         # UI_DEV_CREATE
+
+    def send(self, key, down):
+        event = struct.Struct("llHHi")
+        os.write(self.fd, event.pack(0, 0, 1, KEYS[key], int(down)) + event.pack(0, 0, 0, 0, 0))
+
+    async def tap(self, key):
+        async with self.taps:
+            self.send(key, True)
+            await asyncio.sleep(0.05)
+            self.send(key, False)
+            await asyncio.sleep(0.03)
+
+    def press(self, source, button):
+        key = self.keymap.get(button)
+        if key is None:
+            return
+        if key not in HOLD_KEYS:
+            task = asyncio.ensure_future(self.tap(key))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
+        holders = self.holders.setdefault(key, set())
+        if not holders:
+            self.send(key, True)
+        holders.add((source, button))
+
+    def release(self, source, button):
+        key = self.keymap.get(button)
+        holders = self.holders.get(key, set())
+        if (source, button) in holders:
+            holders.remove((source, button))
+            if not holders:
+                self.send(key, False)
+
+    def close(self):
+        os.close(self.fd)   # removes the device, which releases every key
+
+
+class Bluez:
+    """The few BlueZ calls we need."""
+
+    async def open(self):
+        from dbus_next import BusType
+        from dbus_next.aio import MessageBus
+        self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        self.listeners = {}     # object path -> callback(changed properties)
+        self.bus.add_message_handler(self.on_message)
+        rule = "type='signal',sender='org.bluez',member='PropertiesChanged'"
+        await self.call("/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule,
+                        dest="org.freedesktop.DBus")
+
+    def on_message(self, msg):
+        if msg.member == "PropertiesChanged" and msg.path in self.listeners:
+            self.listeners[msg.path]({k: v.value for k, v in msg.body[1].items()})
+
+    async def call(self, path, interface, member, signature="", *body, dest="org.bluez", timeout=20):
+        from dbus_next import Message, MessageType
+        reply = await asyncio.wait_for(self.bus.call(Message(
+            destination=dest, path=path, interface=interface, member=member,
+            signature=signature, body=list(body))), timeout)
+        if reply.message_type is MessageType.ERROR:
+            raise OSError(f"{member}: {reply.body[0] if reply.body else reply.error_name}")
+        return reply.body[0] if reply.body else None
+
+    async def objects(self, interface):
+        """{path: properties} of every object that has this interface."""
+        found = await self.call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+        return {path: {k: v.value for k, v in ifaces[interface].items()}
+                for path, ifaces in found.items() if interface in ifaces}
+
+    async def write(self, path, data):
+        from dbus_next import Variant
+        await self.call(path, "org.bluez.GattCharacteristic1", "WriteValue", "aya{sv}",
+                        data, {"type": Variant("s", "command")})
+
+
+class Controller:
+    """One connected Click."""
+
+    def __init__(self, bluez, keyboard, path, kind, idle_restart):
+        self.bluez, self.keyboard, self.path, self.kind = bluez, keyboard, path, kind
+        self.name = NAMES[kind]
+        # Only the right v2. The left one stops because it is locked, not because it is asleep.
+        self.idle_restart = idle_restart if kind == V2_RIGHT else 0
+        self.pressed = set()
+        self.last_press = time.monotonic()
+        self.gone = asyncio.Event()
+        self.chars = {}
+        self.battery = None
+        self.warned = False
+
+    async def connect(self):
+        self.bluez.listeners[self.path] = self.on_device
+        await self.bluez.call(self.path, "org.bluez.Device1", "Connect")
+        for _ in range(100):
+            props = (await self.bluez.objects("org.bluez.Device1")).get(self.path, {})
+            if props.get("ServicesResolved"):
+                break
+            if self.gone.is_set() or not props:
+                raise OSError("connection lost")
+            await asyncio.sleep(0.1)
+        else:
+            raise OSError("no services found")
+        for path, props in (await self.bluez.objects("org.bluez.GattCharacteristic1")).items():
+            if path.startswith(self.path + "/"):
+                self.chars[props["UUID"].lower()] = path
+        if not {ASYNC, WRITE, SYNC} <= self.chars.keys():
+            raise OSError("Zwift service missing; update the firmware with Zwift Companion")
+        for uuid in (ASYNC, SYNC):
+            self.bluez.listeners[self.chars[uuid]] = self.on_value
+            await self.bluez.call(self.chars[uuid], "org.bluez.GattCharacteristic1", "StartNotify")
+        hello = b"RideOn" if self.kind == V1 else b"RideOn\x02\x03"
+        await self.bluez.write(self.chars[WRITE], hello)
+        self.last_press = time.monotonic()
+
+    def on_device(self, changed):
+        if changed.get("Connected") is False:
+            self.gone.set()
+
+    def on_value(self, changed):
+        if "Value" not in changed:
+            return
+        packet = bytes(changed["Value"])
+        if DEBUG:
+            log(f"{self.name}: {time.monotonic():.2f} {packet.hex(' ')}")
+        if packet in LOCKED and not self.warned:
+            self.warned = True
+            log(f"{self.name}: locked by Zwift, its buttons have stopped. "
+                "Connect it in the Zwift app once to unlock it for about a day.")
+        elif packet[:2] == b"\x19\x10" and len(packet) > 2 and packet[2] != self.battery:
+            self.battery = packet[2]
+            log(f"{self.name}: battery {self.battery}%")
+        pressed = decode(self.kind, packet)
+        if pressed is not None:
+            self.update(pressed)
+
+    def update(self, pressed):
+        for button in self.pressed - pressed:
+            self.keyboard.release(self.path, button)
+        for button in sorted(pressed - self.pressed):
+            log(f"{self.name}: {button} -> {self.keyboard.keymap.get(button, 'nothing')}")
+            self.keyboard.press(self.path, button)
+        if pressed != self.pressed:
+            self.last_press = time.monotonic()
+        self.pressed = pressed
+
+    async def run(self):
+        """Return once the controller is disconnected."""
+        while not self.gone.is_set():
+            try:
+                await asyncio.wait_for(self.gone.wait(), 1)
+            except TimeoutError:
+                idle = time.monotonic() - self.last_press
+                if self.idle_restart and not self.pressed and idle >= self.idle_restart:
+                    await self.bluez.write(self.chars[WRITE], RESTART)
+                    await asyncio.sleep(0.3)
+                    return
+
+    async def close(self):
+        self.update(set())
+        for path in (self.path, *self.chars.values()):
+            self.bluez.listeners.pop(path, None)
+        try:
+            await self.bluez.call(self.path, "org.bluez.Device1", "Disconnect", timeout=5)
+        except (OSError, TimeoutError):
+            pass
+
+
+async def bridge(keymap, idle_restart):
+    """Find controllers and keep them connected until cancelled."""
+    from dbus_next import Variant
+    keyboard = Keyboard(keymap)
+    bluez = Bluez()
+    active, known = {}, set()   # path -> task; every path that has connected before
+
+    async def session(controller):
+        try:
+            await controller.run()
+        except (OSError, TimeoutError) as error:
+            log(f"{controller.name}: {error}")
+        finally:
+            await controller.close()
+            active.pop(controller.path, None)
+
+    async def scan(adapter, seconds):
+        """Return (path, kind) of a new controller, or None."""
+        await bluez.call(adapter, "org.bluez.Adapter1", "SetDiscoveryFilter", "a{sv}",
+                         {"Transport": Variant("s", "le")})
+        await bluez.call(adapter, "org.bluez.Adapter1", "StartDiscovery")
+        try:
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                await asyncio.sleep(0.5)
+                for path, props in (await bluez.objects("org.bluez.Device1")).items():
+                    data = props.get("ManufacturerData", {}).get(ZWIFT_COMPANY)
+                    kind = bytes(data.value)[:1] if data else b""
+                    # RSSI is only there while the device is actually being seen.
+                    if kind and kind[0] in NAMES and "RSSI" in props and path not in active:
+                        return path, kind[0]
+        finally:
+            await bluez.call(adapter, "org.bluez.Adapter1", "StopDiscovery")
+
+    try:
+        await bluez.open()
+        log("looking for controllers, press a button to wake them")
+        problem = None
+        while True:
+            try:
+                adapters = await bluez.objects("org.bluez.Adapter1")
+                adapter = next((p for p, a in adapters.items() if a.get("Powered")), None)
+                if adapter is None:
+                    raise OSError("Bluetooth is off")
+                found = await scan(adapter, 5)
+                if found:
+                    path, kind = found
+                    controller = Controller(bluez, keyboard, path, kind, idle_restart)
+                    try:
+                        await controller.connect()
+                    except BaseException:
+                        await controller.close()
+                        raise
+                    if path not in known:
+                        log(f"{controller.name}: connected")
+                    known.add(path)
+                    active[path] = asyncio.ensure_future(session(controller))
+                elif active and known <= active.keys():
+                    # Everything seen so far is connected: only look now and then.
+                    for _ in range(20):
+                        await asyncio.sleep(1)
+                        if not known <= active.keys():
+                            break
+                problem = None
+            except (OSError, TimeoutError) as error:
+                if str(error) != problem:
+                    problem = str(error)
+                    log(problem or "Bluetooth did not answer")
+                await asyncio.sleep(2)
+    finally:
+        tasks = list(active.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        keyboard.close()
+
+
+def mapping(text):
+    button, _, key = text.lower().partition("=")
+    if button not in KEYMAP or key not in KEYS and key != "none":
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: use BUTTON=KEY\n  buttons: {' '.join(KEYMAP)}\n  keys: none {' '.join(KEYS)}")
+    return button, key
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="Use Zwift Click controllers as a keyboard for MyWhoosh.")
+    parser.add_argument("--map", type=mapping, action="append", default=[], metavar="BUTTON=KEY",
+                        help="change a button, e.g. --map y=1 (repeatable; 'none' turns it off)")
+    parser.add_argument("--idle-restart", type=float, default=IDLE_RESTART, metavar="SECONDS",
+                        help="restart an unused right Click v2 before it falls asleep "
+                             "(default: %(default)s, 0 = never)")
+    parser.add_argument("--debug", action="store_true", help="print every packet received")
+    parser.add_argument("command", nargs=argparse.REMAINDER,
+                        help="program to start; the bridge stops when it exits")
+    args = parser.parse_args()
+    global DEBUG
+    DEBUG = args.debug
+    keymap = {b: k for b, k in (KEYMAP | dict(args.map)).items() if k != "none"}
+
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+
+    # The game comes first: it starts, and keeps running, even if the bridge can't.
+    game = await asyncio.create_subprocess_exec(*args.command) if args.command else None
+    work = asyncio.ensure_future(bridge(keymap, args.idle_restart))
+    ending = asyncio.ensure_future(game.wait() if game else stop.wait())
+    await asyncio.wait({work, ending}, return_when=asyncio.FIRST_COMPLETED)
+    failed = work.done()
+    if failed:
+        log(f"stopped: {work.exception()!r}")
+    work.cancel()
+    await asyncio.gather(work, return_exceptions=True)
+    if game:
+        return await game.wait()
+    ending.cancel()
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
